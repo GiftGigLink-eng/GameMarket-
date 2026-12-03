@@ -1,0 +1,576 @@
+rules_version = '2';
+
+// GameMarket Firestore Security Rules  (project: gamemarket-72f54, database: (default))
+//
+// Design notes
+//  * Security never depends on the React client. Every write is validated here.
+//  * Administrators are identified ONLY by the trusted Firebase Auth custom claim
+//    `admin: true`, which can be set solely from a trusted Admin SDK environment
+//    (see scripts/set-admin-claim.mjs). No Firestore field can grant admin rights.
+//  * Open provider registration does NOT mean open privileges: publishing a listing needs a
+//    completed provider profile (country, individual/business, policy acceptance), restricted
+//    accounts are blocked everywhere, and the "verified" status only exists as an
+//    administrator-written document (provider_verifications).
+//  * Timestamps must equal request.time (i.e. be written with serverTimestamp()).
+//  * Rating aggregates on a listing can only change in the same atomic write as a genuine
+//    review (getAfter/existsAfter), and a review can only be created together with that bump.
+//  * Prices are stored in the provider's own currency; nothing here (or anywhere) converts them.
+//  * Document-access calls (get/exists/getAfter) are kept well below the 10 per-request and
+//    20 per-batch limits.
+//  * Everything not listed here is denied by default.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- helpers
+    function signedIn() { return request.auth != null; }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() { return signedIn() && request.auth.token.get('admin', false) == true; }
+    function isRestricted() {
+      return exists(/databases/$(database)/documents/restrictions/$(request.auth.uid));
+    }
+    // A signed-in account that has not been restricted by moderation.
+    function activeMember() { return signedIn() && !isRestricted(); }
+
+    function str(value, min, max) {
+      return value is string && value.size() >= min && value.size() <= max;
+    }
+    function validCategory(value) {
+      return value in ['coaching', 'graphics_design', 'video_editing', 'tournaments_events', 'community', 'other'];
+    }
+    // Keep in sync with CURRENCY_CODES in src/lib/international.ts (a unit test checks this).
+    function validCurrency(value) {
+      return value in ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'NZD', 'CHF', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'HUF', 'RON',
+        'UAH', 'TRY', 'ILS', 'AED', 'SAR', 'QAR', 'KWD', 'EGP', 'MAD', 'NGN', 'GHS', 'KES', 'UGX', 'TZS', 'ZAR', 'XOF',
+        'XAF', 'ETB', 'RWF', 'INR', 'PKR', 'BDT', 'LKR', 'CNY', 'JPY', 'KRW', 'HKD', 'SGD', 'MYR', 'IDR', 'PHP', 'THB',
+        'VND', 'TWD', 'BRL', 'MXN', 'ARS', 'CLP', 'COP', 'PEN',
+        'AFN', 'ALL', 'AMD', 'AOA', 'AWG', 'AZN', 'BAM', 'BBD', 'BGN', 'BHD', 'BIF', 'BMD', 'BND', 'BOB', 'BSD', 'BTN',
+        'BWP', 'BYN', 'BZD', 'CDF', 'CRC', 'CUP', 'CVE', 'DJF', 'DOP', 'DZD', 'ERN', 'FJD', 'FKP', 'GEL', 'GIP', 'GMD',
+        'GNF', 'GTQ', 'GYD', 'HNL', 'HTG', 'IQD', 'IRR', 'ISK', 'JMD', 'JOD', 'KGS', 'KHR', 'KMF', 'KPW', 'KYD', 'KZT',
+        'LAK', 'LBP', 'LRD', 'LSL', 'LYD', 'MDL', 'MGA', 'MKD', 'MMK', 'MNT', 'MOP', 'MRU', 'MUR', 'MVR', 'MWK', 'MZN',
+        'NAD', 'NIO', 'NPR', 'OMR', 'PAB', 'PGK', 'PYG', 'RSD', 'RUB', 'SBD', 'SCR', 'SDG', 'SHP', 'SLE', 'SOS', 'SRD',
+        'SSP', 'STN', 'SYP', 'SZL', 'TJS', 'TMT', 'TND', 'TOP', 'TTD', 'UYU', 'UZS', 'VES', 'VUV', 'WST', 'XCD', 'XCG', 'XPF',
+        'YER', 'ZMW', 'ZWG'];
+    }
+    function isCountry(value) { return value is string && value.matches('^[A-Z]{2}$'); }
+
+    // Element `i` of a list is absent or a string whose length is within [min, max].
+    function itemOk(items, i, min, max) {
+      return items.size() <= i || (items[i] is string && items[i].size() >= min && items[i].size() <= max);
+    }
+    // Up to 8 strings of at most 24 characters (tags and skills).
+    function shortList(items) {
+      return items is list && items.size() <= 8
+        && itemOk(items, 0, 0, 24) && itemOk(items, 1, 0, 24) && itemOk(items, 2, 0, 24) && itemOk(items, 3, 0, 24)
+        && itemOk(items, 4, 0, 24) && itemOk(items, 5, 0, 24) && itemOk(items, 6, 0, 24) && itemOk(items, 7, 0, 24);
+    }
+    // Up to 5 non-empty strings of at most 80 characters ("what is included").
+    function highlightList(items) {
+      return items is list && items.size() <= 5
+        && itemOk(items, 0, 1, 80) && itemOk(items, 1, 1, 80) && itemOk(items, 2, 1, 80)
+        && itemOk(items, 3, 1, 80) && itemOk(items, 4, 1, 80);
+    }
+    // Strict HTTPS portfolio link allowlist (no arbitrary external URLs, no userinfo `@`).
+    function validPortfolioUrl(u) {
+      return str(u, 12, 160)
+        && u.matches('^https://(www\\.)?(youtube\\.com|youtu\\.be|twitch\\.tv|behance\\.net|artstation\\.com|dribbble\\.com|github\\.com|figma\\.com|vimeo\\.com)/[A-Za-z0-9._~/%?&=+#@-]+$');
+    }
+    function portfolioItemOk(items, i) {
+      return items.size() <= i || validPortfolioUrl(items[i]);
+    }
+    function portfolioList(items) {
+      return items is list && items.size() <= 4
+        && portfolioItemOk(items, 0) && portfolioItemOk(items, 1)
+        && portfolioItemOk(items, 2) && portfolioItemOk(items, 3);
+    }
+    function profileDoc(uid) {
+      return get(/databases/$(database)/documents/public_profiles/$(uid)).data;
+    }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // ------------------------------------------------------- public profiles
+    // Public data only. No email, no role, no private fields, no ratings.
+    function profileShape(d) {
+      return d.keys().hasOnly(['displayName', 'bio', 'skills', 'location', 'country', 'providerType', 'businessName', 'portfolioLinks', 'policyAcceptedAt', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['displayName', 'bio', 'updatedAt'])
+        && str(d.displayName, 2, 30)
+        && str(d.bio, 0, 300)
+        && (!('skills' in d) || shortList(d.skills))
+        && (!('location' in d) || str(d.location, 0, 50))
+        && (!('country' in d) || isCountry(d.country))
+        && (!('providerType' in d) || d.providerType in ['individual', 'business'])
+        && (!('businessName' in d) || str(d.businessName, 2, 60))
+        && (!('portfolioLinks' in d) || portfolioList(d.portfolioLinks))
+        && (d.get('providerType', null) != 'business' || ('businessName' in d))
+        && d.updatedAt == request.time;
+    }
+
+    match /public_profiles/{uid} {
+      allow get: if true;          // single profiles are public; the collection cannot be scanned
+      allow list: if false;
+      allow create: if owns(uid) && activeMember()
+        && profileShape(request.resource.data)
+        && request.resource.data.keys().hasAll(['createdAt'])
+        && request.resource.data.createdAt == request.time
+        && (!('policyAcceptedAt' in request.resource.data) || request.resource.data.policyAcceptedAt == request.time);
+      allow update: if owns(uid) && activeMember()
+        && profileShape(request.resource.data)
+        && request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null)
+        // Once country or providerType is set on the profile, it cannot be cleared (prevents silent un-onboarding).
+        && (!('country' in resource.data) || ('country' in request.resource.data))
+        && (!('providerType' in resource.data) || ('providerType' in request.resource.data))
+        // policyAcceptedAt may be set once (now) and then never removed or rewritten
+        && (request.resource.data.get('policyAcceptedAt', null) == resource.data.get('policyAcceptedAt', null)
+          || (!('policyAcceptedAt' in resource.data) && request.resource.data.policyAcceptedAt == request.time));
+      allow delete: if false;
+    }
+
+    // --------------------------------------------------------------- services
+    function priceFields(d) {
+      return d.pricingType in ['fixed', 'starting_at']
+        && d.priceAmount is number && d.priceAmount > 0 && d.priceAmount <= 1000000000
+        && d.currency is string && validCurrency(d.currency);
+    }
+    function serviceContent(d) {
+      return str(d.title, 8, 90)
+        && str(d.description, 30, 1600)
+        && validCategory(d.category)
+        && str(d.game, 0, 50)
+        && priceFields(d)
+        && d.deliveryDays is int && d.deliveryDays >= 1 && d.deliveryDays <= 60
+        && shortList(d.tags)
+        && highlightList(d.highlights);
+    }
+    // Open registration with controls: the author must have finished provider onboarding.
+    function mayPublish(d) {
+      let p = profileDoc(request.auth.uid);
+      return p.get('providerType', null) in ['individual', 'business']
+        && p.get('country', null) is string
+        && p.get('policyAcceptedAt', null) is timestamp
+        && (p.get('providerType', null) != 'business' || p.get('businessName', '').size() >= 2)
+        && d.sellerName == p.displayName
+        && d.sellerCountry == p.country;
+    }
+    // The only way a listing's rating can change: one more genuine review, written in the same
+    // atomic write. Bookkeeping field `lastReviewId` points at that review.
+    function ratingBump(sid) {
+      let after = request.resource.data;
+      let before = resource.data;
+      return after.diff(before).affectedKeys().hasOnly(['ratingCount', 'ratingSum', 'ratingAvg', 'lastReviewId'])
+        && after.lastReviewId is string && after.lastReviewId.size() > 0
+        && !exists(/databases/$(database)/documents/reviews/$(after.lastReviewId))
+        && existsAfter(/databases/$(database)/documents/reviews/$(after.lastReviewId))
+        && getAfter(/databases/$(database)/documents/reviews/$(after.lastReviewId)).data.serviceId == sid
+        && getAfter(/databases/$(database)/documents/reviews/$(after.lastReviewId)).data.buyerId == request.auth.uid
+        && after.ratingCount == before.ratingCount + 1
+        && after.ratingSum == before.ratingSum + getAfter(/databases/$(database)/documents/reviews/$(after.lastReviewId)).data.rating
+        && after.ratingAvg is number
+        && after.ratingAvg * after.ratingCount - after.ratingSum < 0.001
+        && after.ratingSum - after.ratingAvg * after.ratingCount < 0.001;
+    }
+
+    match /services/{serviceId} {
+      // Active listings are public to list; a paused listing stays readable by direct link (so buyers can still
+      // review a finished order). Removed listings are visible only to the owner and admins.
+      allow get: if isAdmin()
+        || resource.data.status in ['active', 'paused']
+        || owns(resource.data.sellerId);
+      // Lists must carry an explicit limit (<= 50) so the catalogue cannot be scraped in one query.
+      allow list: if request.query.limit <= 50
+        && (isAdmin() || resource.data.status == 'active' || owns(resource.data.sellerId));
+
+      allow create: if activeMember()
+        && request.resource.data.keys().hasOnly(['sellerId', 'sellerName', 'sellerCountry', 'title', 'description', 'category', 'game', 'pricingType', 'priceAmount', 'currency', 'deliveryDays', 'tags', 'highlights', 'status', 'ratingCount', 'ratingSum', 'ratingAvg', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['sellerId', 'sellerName', 'sellerCountry', 'title', 'description', 'category', 'game', 'pricingType', 'priceAmount', 'currency', 'deliveryDays', 'tags', 'highlights', 'status', 'ratingCount', 'ratingSum', 'ratingAvg', 'createdAt', 'updatedAt'])
+        && request.resource.data.sellerId == request.auth.uid
+        && mayPublish(request.resource.data)
+        && serviceContent(request.resource.data)
+        && request.resource.data.status == 'active'
+        && request.resource.data.ratingCount == 0
+        && request.resource.data.ratingSum == 0
+        && request.resource.data.ratingAvg == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // Owner edits. Identity, country, createdAt and ALL rating fields can never be changed by
+      // the owner. A listing removed by moderation can no longer be edited by its owner.
+      allow update: if activeMember()
+        && owns(resource.data.sellerId)
+        && resource.data.status in ['active', 'paused']
+        && changed().hasOnly(['title', 'description', 'category', 'game', 'pricingType', 'priceAmount', 'currency', 'deliveryDays', 'tags', 'highlights', 'status', 'updatedAt'])
+        && serviceContent(request.resource.data)
+        && request.resource.data.status in ['active', 'paused']
+        && request.resource.data.updatedAt == request.time;
+
+      // A buyer's review bumps the listing's aggregate (and nothing else).
+      allow update: if activeMember() && ratingBump(serviceId);
+
+      // Moderation: administrators may remove a listing or restore it to paused.
+      allow update: if isAdmin()
+        && changed().hasOnly(['status', 'moderationNote', 'updatedAt'])
+        && request.resource.data.status in ['removed', 'paused']
+        && (!('moderationNote' in request.resource.data) || str(request.resource.data.moderationNote, 0, 500))
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // ----------------------------------------------------------------- orders
+    // An order is a service workflow record. It is NOT proof of payment: it only snapshots the
+    // listed price and currency.
+    function orderMatchesListing(d) {
+      let me = profileDoc(request.auth.uid);
+      let svc = get(/databases/$(database)/documents/services/$(d.serviceId)).data;
+      return !exists(/databases/$(database)/documents/restrictions/$(d.sellerId))
+        && svc.sellerId == d.sellerId
+        && svc.status == 'active'
+        && svc.title == d.serviceTitle
+        && svc.priceAmount == d.priceAmount
+        && svc.currency == d.currency
+        && svc.pricingType == d.pricingType
+        && svc.deliveryDays == d.deliveryDays
+        && svc.sellerName == d.sellerName
+        && me.displayName == d.buyerName;
+    }
+    // Status change that also records when the new status was entered.
+    function stamped(key) {
+      return changed().hasOnly(['status', 'updatedAt', key])
+        && request.resource.data[key] == request.time;
+    }
+
+    match /orders/{orderId} {
+      allow get: if signedIn()
+        && (isAdmin() || resource.data.buyerId == request.auth.uid || resource.data.sellerId == request.auth.uid);
+      allow list: if signedIn()
+        && (resource.data.buyerId == request.auth.uid
+          || resource.data.sellerId == request.auth.uid
+          || (isAdmin() && request.query.limit <= 50));
+
+      allow create: if activeMember()
+        && request.resource.data.keys().hasOnly(['serviceId', 'serviceTitle', 'priceAmount', 'currency', 'pricingType', 'deliveryDays', 'buyerId', 'buyerName', 'sellerId', 'sellerName', 'brief', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['serviceId', 'serviceTitle', 'priceAmount', 'currency', 'pricingType', 'deliveryDays', 'buyerId', 'buyerName', 'sellerId', 'sellerName', 'brief', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.serviceId is string
+        && !request.resource.data.serviceId.matches('.*/.*')
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.sellerId != request.auth.uid
+        && str(request.resource.data.brief, 20, 1200)
+        && request.resource.data.status == 'requested'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && orderMatchesListing(request.resource.data);
+
+      // Valid transitions (mirrors SELLER_TRANSITIONS / BUYER_TRANSITIONS in the client). Each
+      // change records its own timestamp; identity, brief, price and listing reference are immutable.
+      //   provider (active): requested -> accepted (dueAt <= +90d) | declined | cancelled
+      //                      accepted  -> in_progress | cancelled
+      //                      in_progress -> delivered (requires deliveryNote) | cancelled
+      //   buyer (active):    requested -> cancelled
+      //                      delivered -> completed
+      //                      accepted | in_progress | delivered -> cancelled (only if provider is restricted)
+      //   admin resolution:  requested | accepted | in_progress | delivered -> cancelled (with resolvedBy + resolutionNote)
+      allow update: if request.resource.data.updatedAt == request.time
+        && (
+          (activeMember() && (
+            (resource.data.sellerId == request.auth.uid && (
+              (resource.data.status == 'requested' && request.resource.data.status == 'accepted'
+                && changed().hasOnly(['status', 'updatedAt', 'acceptedAt', 'dueAt'])
+                && request.resource.data.acceptedAt == request.time
+                && request.resource.data.dueAt is timestamp
+                && request.resource.data.dueAt > request.time
+                && request.resource.data.dueAt <= request.time + duration.value(90, 'd'))
+              || (resource.data.status == 'requested' && request.resource.data.status == 'declined' && stamped('declinedAt'))
+              || (resource.data.status == 'requested' && request.resource.data.status == 'cancelled' && stamped('cancelledAt'))
+              || (resource.data.status == 'accepted' && request.resource.data.status == 'in_progress' && stamped('startedAt'))
+              || (resource.data.status == 'accepted' && request.resource.data.status == 'cancelled' && stamped('cancelledAt'))
+              || (resource.data.status == 'in_progress' && request.resource.data.status == 'cancelled' && stamped('cancelledAt'))
+              || (resource.data.status == 'in_progress' && request.resource.data.status == 'delivered'
+                && changed().hasOnly(['status', 'updatedAt', 'deliveredAt', 'deliveryNote'])
+                && request.resource.data.deliveredAt == request.time
+                && str(request.resource.data.deliveryNote, 1, 1000))
+            ))
+            || (resource.data.buyerId == request.auth.uid && (
+              (resource.data.status == 'requested' && request.resource.data.status == 'cancelled' && stamped('cancelledAt'))
+              || (resource.data.status == 'delivered' && request.resource.data.status == 'completed' && stamped('completedAt'))
+              || (resource.data.status in ['accepted', 'in_progress', 'delivered']
+                && request.resource.data.status == 'cancelled'
+                && exists(/databases/$(database)/documents/restrictions/$(resource.data.sellerId))
+                && stamped('cancelledAt'))
+            ))
+          ))
+          || (isAdmin()
+            && resource.data.status in ['requested', 'accepted', 'in_progress', 'delivered']
+            && request.resource.data.status == 'cancelled'
+            && changed().hasOnly(['status', 'updatedAt', 'cancelledAt', 'resolvedBy', 'resolutionNote'])
+            && request.resource.data.cancelledAt == request.time
+            && request.resource.data.resolvedBy == request.auth.uid
+            && str(request.resource.data.resolutionNote, 3, 500))
+        );
+
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------- conversations
+    // Document ID is `<smallerUid>_<largerUid>_<serviceId>` (enforced server-side below), so only
+    // one conversation document can exist between two participants about a given listing. Only the
+    // buyer side may start a conversation: a provider cannot cold-message arbitrary members.
+    function conversationReferencesOk(d) {
+      let a = profileDoc(d.participantIds[0]);
+      let b = profileDoc(d.participantIds[1]);
+      let svc = get(/databases/$(database)/documents/services/$(d.contextServiceId)).data;
+      return d.participantNames is map
+        && d.participantNames.keys().hasOnly(d.participantIds)
+        && d.participantNames.keys().hasAll(d.participantIds)
+        && d.participantNames[d.participantIds[0]] == a.displayName
+        && d.participantNames[d.participantIds[1]] == b.displayName
+        && svc.status in ['active', 'paused']
+        && svc.sellerId in d.participantIds
+        && !exists(/databases/$(database)/documents/restrictions/$(svc.sellerId))
+        && svc.sellerId != request.auth.uid;   // buyers start conversations; providers reply
+    }
+    // A participant may only touch their own entry of the `readAt` map, and only with server time.
+    function ownReadOnly() {
+      return request.resource.data.readAt is map
+        && request.resource.data.readAt.diff(resource.data.readAt).affectedKeys().hasOnly([request.auth.uid])
+        && request.resource.data.readAt[request.auth.uid] == request.time;
+    }
+
+    match /conversations/{conversationId} {
+      // `resource == null` lets a participant-to-be probe a not-yet-created conversation
+      // (needed by the create-if-missing transaction). It reveals nothing but non-existence.
+      allow get: if signedIn()
+        && (resource == null || request.auth.uid in resource.data.participantIds);
+      allow list: if signedIn() && request.auth.uid in resource.data.participantIds;
+
+      allow create: if activeMember()
+        && request.resource.data.keys().hasOnly(['participantIds', 'participantNames', 'contextServiceId', 'createdAt', 'updatedAt', 'lastMessage', 'lastSenderId', 'readAt'])
+        && request.resource.data.keys().hasAll(['participantIds', 'participantNames', 'contextServiceId', 'createdAt', 'updatedAt', 'lastMessage', 'lastSenderId', 'readAt'])
+        && request.resource.data.participantIds is list
+        && request.resource.data.participantIds.size() == 2
+        && str(request.resource.data.participantIds[0], 1, 128)
+        && str(request.resource.data.participantIds[1], 1, 128)
+        && !request.resource.data.participantIds[0].matches('.*/.*')
+        && !request.resource.data.participantIds[1].matches('.*/.*')
+        && request.resource.data.participantIds[0] < request.resource.data.participantIds[1]
+        && request.auth.uid in request.resource.data.participantIds
+        && str(request.resource.data.contextServiceId, 1, 128)
+        && !request.resource.data.contextServiceId.matches('.*/.*')
+        && conversationId == request.resource.data.participantIds[0] + '_' + request.resource.data.participantIds[1] + '_' + request.resource.data.contextServiceId
+        && request.resource.data.lastMessage == ''
+        && request.resource.data.lastSenderId == ''
+        && request.resource.data.readAt is map && request.resource.data.readAt.size() == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && conversationReferencesOk(request.resource.data);
+
+      allow update: if activeMember()
+        && request.auth.uid in resource.data.participantIds
+        && (
+          // a message was sent: preview, sender and time
+          (changed().hasOnly(['lastMessage', 'lastSenderId', 'updatedAt'])
+            && str(request.resource.data.lastMessage, 0, 160)
+            && request.resource.data.lastSenderId == request.auth.uid
+            && request.resource.data.updatedAt == request.time)
+          // the conversation was opened: my own read marker
+          || (changed().hasOnly(['readAt']) && ownReadOnly())
+        );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        function parentParticipants() {
+          return get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+        }
+        allow read: if signedIn() && request.auth.uid in parentParticipants();
+        allow create: if activeMember()
+          && request.auth.uid in parentParticipants()
+          && request.resource.data.keys().hasOnly(['senderId', 'text', 'createdAt'])
+          && request.resource.data.keys().hasAll(['senderId', 'text', 'createdAt'])
+          && request.resource.data.senderId == request.auth.uid
+          && str(request.resource.data.text, 1, 2000)
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------- reviews
+    // Review ID == order ID => at most one review per order. Updates are denied, so a second
+    // create on the same ID is rejected. A review must arrive together with the listing's
+    // rating bump (getAfter), so ratings can never drift from real reviews.
+    function reviewMatchesOrder(d) {
+      let o = get(/databases/$(database)/documents/orders/$(d.orderId)).data;
+      return o.buyerId == request.auth.uid
+        && o.status == 'completed'
+        && o.serviceId == d.serviceId
+        && o.sellerId == d.sellerId
+        && o.buyerName == d.buyerName;
+    }
+
+    match /reviews/{reviewId} {
+      allow get: if true;
+      allow list: if request.query.limit <= 50;
+      allow create: if activeMember()
+        && request.resource.data.keys().hasOnly(['orderId', 'serviceId', 'sellerId', 'buyerId', 'buyerName', 'rating', 'comment', 'createdAt'])
+        && request.resource.data.keys().hasAll(['orderId', 'serviceId', 'sellerId', 'buyerId', 'buyerName', 'rating', 'comment', 'createdAt'])
+        && request.resource.data.orderId is string
+        && request.resource.data.serviceId is string
+        && !request.resource.data.serviceId.matches('.*/.*')
+        && reviewId == request.resource.data.orderId
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && str(request.resource.data.comment, 5, 600)
+        && request.resource.data.createdAt == request.time
+        && reviewMatchesOrder(request.resource.data)
+        && getAfter(/databases/$(database)/documents/services/$(request.resource.data.serviceId)).data.get('lastReviewId', null) == request.resource.data.orderId;
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------- reports
+    // Report ID == `<reporterId>_<targetType>_<targetId>` => one report per user per target.
+    // Only administrators can read reports or record decisions.
+    match /reports/{reportId} {
+      allow create: if activeMember()
+        && request.resource.data.keys().hasOnly(['reporterId', 'targetType', 'targetId', 'reason', 'details', 'createdAt', 'status'])
+        && request.resource.data.keys().hasAll(['reporterId', 'targetType', 'targetId', 'reason', 'details', 'createdAt', 'status'])
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.targetType in ['service', 'user']
+        && str(request.resource.data.targetId, 1, 128)
+        && !request.resource.data.targetId.matches('.*/.*')
+        && (request.resource.data.targetType != 'user' || request.resource.data.targetId != request.auth.uid)
+        && reportId == request.resource.data.reporterId + '_' + request.resource.data.targetType + '_' + request.resource.data.targetId
+        && (request.resource.data.targetType == 'service'
+          ? exists(/databases/$(database)/documents/services/$(request.resource.data.targetId))
+          : exists(/databases/$(database)/documents/public_profiles/$(request.resource.data.targetId)))
+        && str(request.resource.data.reason, 3, 80)
+        && str(request.resource.data.details, 0, 1000)
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time;
+
+      allow read: if isAdmin();
+
+      allow update: if isAdmin()
+        && changed().hasOnly(['status', 'resolution', 'reviewedBy', 'updatedAt'])
+        && request.resource.data.status in ['reviewed', 'actioned', 'dismissed']
+        && 'resolution' in request.resource.data
+        && str(request.resource.data.resolution, 0, 500)
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // ----------------------------------------------------------- restrictions
+    // Account restrictions are written only by administrators. A restricted user may
+    // read their own notice so the app can explain what happened.
+    match /restrictions/{uid} {
+      allow get: if owns(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(['reason', 'restrictedBy', 'createdAt'])
+        && request.resource.data.keys().hasAll(['reason', 'restrictedBy', 'createdAt'])
+        && str(request.resource.data.reason, 3, 300)
+        && request.resource.data.restrictedBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Minimal restriction indicator synchronized atomically with `restrictions/{uid}`.
+    // Readable individually only by authenticated users (e.g. buyers checking order
+    // cancellation eligibility); collection listing is denied; exposes ONLY
+    // `{ restricted: true, updatedAt }` (never moderation reasons or admin UIDs).
+    match /restriction_statuses/{uid} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(['restricted', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['restricted', 'updatedAt'])
+        && request.resource.data.restricted == true
+        && request.resource.data.updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/restrictions/$(uid));
+      allow delete: if isAdmin()
+        && !existsAfter(/databases/$(database)/documents/restrictions/$(uid));
+    }
+
+    // ------------------------------------------------------------ verification
+    // "Verified" exists only as a document an administrator wrote. Nothing a member can write
+    // produces the badge. Anyone can read a single status (to show the badge); only admins can list.
+    match /provider_verifications/{uid} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['status', 'verifiedBy', 'note', 'verifiedAt'])
+        && request.resource.data.keys().hasAll(['status', 'verifiedBy', 'verifiedAt'])
+        && request.resource.data.status == 'verified'
+        && request.resource.data.verifiedBy == request.auth.uid
+        && (!('note' in request.resource.data) || str(request.resource.data.note, 0, 300))
+        && request.resource.data.verifiedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();   // revoke
+    }
+
+    function requestMatchesProfile(d) {
+      let p = profileDoc(request.auth.uid);
+      return d.displayName == p.displayName
+        && d.providerType == p.get('providerType', null)
+        && d.country == p.get('country', null);
+    }
+
+    // A provider asks to be verified; an administrator decides.
+    match /verification_requests/{uid} {
+      allow get: if owns(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if activeMember() && owns(uid)
+        && request.resource.data.keys().hasOnly(['displayName', 'providerType', 'country', 'note', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['displayName', 'providerType', 'country', 'note', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.providerType in ['individual', 'business']
+        && isCountry(request.resource.data.country)
+        && str(request.resource.data.note, 20, 500)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && requestMatchesProfile(request.resource.data);
+      // The owner can resubmit a rejected request with a new note.
+      allow update: if activeMember() && owns(uid)
+        && resource.data.status in ['rejected', 'revoked']
+        && changed().hasOnly(['note', 'status', 'updatedAt'])
+        && request.resource.data.status == 'pending'
+        && str(request.resource.data.note, 20, 500)
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAdmin()
+        && resource.data.status in ['pending', 'approved']
+        && changed().hasOnly(['status', 'decisionNote', 'decidedBy', 'updatedAt'])
+        && (resource.data.status == 'pending'
+          ? request.resource.data.status in ['approved', 'rejected']
+          : request.resource.data.status == 'revoked')
+        && str(request.resource.data.decisionNote, 0, 500)
+        && request.resource.data.decidedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------- audit log
+    // Append-only record of administrator decisions.
+    match /moderation_log/{entryId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['action', 'targetType', 'targetId', 'adminId', 'note', 'createdAt'])
+        && request.resource.data.keys().hasAll(['action', 'targetType', 'targetId', 'adminId', 'note', 'createdAt'])
+        && str(request.resource.data.action, 1, 40)
+        && str(request.resource.data.targetType, 1, 40)
+        && str(request.resource.data.targetId, 1, 128)
+        && str(request.resource.data.note, 0, 500)
+        && request.resource.data.adminId == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ----------------------------------------------------------- default deny
+    // `users` and any legacy Gaming Hub collections stay closed (no private profile data is
+    // stored in Firestore in this release).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.local
+.env.*.local
+!.env.example
+.firebase/
+.DS_Store
+*.log
+
+# Never commit credentials
+serviceAccount*.json
+*service-account*.json
+*.pem
+.firebaserc.local
